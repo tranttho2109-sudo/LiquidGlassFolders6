@@ -1,0 +1,9 @@
+Package: com.solidglass.liquidglassfolders6
+Name: LiquidGlassFolders6
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: Modern iOS floating rounded Liquid Glass folder popup with blurred wallpaper backdrop and icon zoom animation for iOS 6.
+Maintainer: SolidGlass26
+Author: SolidGlass26
+Section: Tweaks
+Depends: mobilesubstrate
