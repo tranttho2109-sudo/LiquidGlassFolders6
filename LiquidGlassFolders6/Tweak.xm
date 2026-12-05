@@ -4,10 +4,11 @@
 #import <objc/runtime.h>
 
 // ============================================================================
-// LiquidGlassFolders6 v1.0.2 — 60 FPS GPU-Rasterized Floating Glass Folders
+// LiquidGlassFolders6 v1.0.3 — 60 FPS GPU-Rasterized Floating Glass Folders
 // Eliminates SGX543 offscreen FBO lag during zoom by rasterizing glassCard &
 // titleField into single GPU textures, disabling gridClipView mask during zoom,
-// and running a ~2.5ms 64x96 vImage blur on iPhone 4S (iOS 6).
+// running a ~2.5ms 64x96 vImage blur on iPhone 4S (iOS 6), and requiring a
+// long-press on the folder title to rename (prevents accidental tap-to-edit).
 // ============================================================================
 
 @interface SBIcon : NSObject
@@ -277,6 +278,7 @@ static void LGFLaunchSBIcon(SBIcon *icon) {
 @property (nonatomic, assign) CGPoint originIconCenter;
 @property (nonatomic, assign) BOOL isClosing;
 @property (nonatomic, assign) BOOL isLaunchingApp;
+@property (nonatomic, assign) BOOL isTitleRenameAllowed;
 @property (nonatomic, strong) UIView *backdropContainer;
 @property (nonatomic, strong) UIImageView *backdropImageView;
 @property (nonatomic, strong) UIView *backdropDimView;
@@ -288,6 +290,7 @@ static void LGFLaunchSBIcon(SBIcon *icon) {
 @property (nonatomic, strong) UIScrollView *gridScrollView;
 @property (nonatomic, strong) UIPageControl *pageControl;
 @property (nonatomic, strong) UITapGestureRecognizer *dismissTap;
+@property (nonatomic, strong) UILongPressGestureRecognizer *titleLongPress;
 @property (nonatomic, strong) UILongPressGestureRecognizer *editLongPress;
 - (id)initWithFrame:(CGRect)frame
              folder:(SBFolder *)folder
@@ -341,7 +344,7 @@ static void LGFLaunchSBIcon(SBIcon *icon) {
         self.dismissTap.delegate = self;
         [self addGestureRecognizer:self.dismissTap];
 
-        // 2. Centered Folder Title Floating Above the Liquid Glass Square (tap to rename!)
+        // 2. Centered Folder Title Floating Above the Liquid Glass Square (long-press to rename!)
         CGFloat cardSize = MIN(282.0f, w - 36.0f);
         CGFloat cardX = floorf((float)((w - cardSize) * 0.5f));
         CGFloat cardY = floorf((float)((h - cardSize) * 0.5f)) + 6.0f;
@@ -361,6 +364,7 @@ static void LGFLaunchSBIcon(SBIcon *icon) {
         self.titleField.clearButtonMode = UITextFieldViewModeWhileEditing;
         self.titleField.keyboardAppearance = UIKeyboardAppearanceAlert;
         self.titleField.delegate = self;
+        self.titleField.userInteractionEnabled = NO;
         self.titleField.layer.shadowColor = [UIColor blackColor].CGColor;
         self.titleField.layer.shadowOpacity = 0.38f;
         self.titleField.layer.shadowRadius = 2.5f;
@@ -371,6 +375,13 @@ static void LGFLaunchSBIcon(SBIcon *icon) {
         NSString *name = [folder respondsToSelector:@selector(displayName)] ? [folder displayName] : @"Folder";
         self.titleField.text = (name.length > 0) ? name : @"Folder";
         [self addSubview:self.titleField];
+
+        // Long press on folder title to enter rename mode (prevents accidental tap edits)
+        self.titleLongPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onTitleLongPress:)];
+        self.titleLongPress.minimumPressDuration = 0.50;
+        self.titleLongPress.allowableMovement = 12.0f;
+        self.titleLongPress.delegate = self;
+        [self addGestureRecognizer:self.titleLongPress];
 
         // 3. Floating Rounded Liquid Glass Square (matches LiquidGlassDock6 material & rim!)
         CGFloat radius = 36.0f;
@@ -448,6 +459,7 @@ static void LGFLaunchSBIcon(SBIcon *icon) {
     self.gridScrollView.delegate = nil;
     self.titleField.delegate = nil;
     self.dismissTap.delegate = nil;
+    self.titleLongPress.delegate = nil;
 }
 
 - (void)buildIconGrid {
@@ -632,20 +644,73 @@ static void LGFLaunchSBIcon(SBIcon *icon) {
 
 #pragma mark - Gestures & Interactions
 
+- (CGRect)titleHitRect {
+    CGRect fieldFrame = self.titleField.frame;
+    if ([self.titleField isFirstResponder]) {
+        return fieldFrame;
+    }
+    NSString *text = self.titleField.text;
+    CGFloat textW = 0.0f;
+    if (text.length > 0 && self.titleField.font) {
+        textW = [text sizeWithFont:self.titleField.font].width;
+    }
+    CGFloat hitW = MAX(96.0f, ceilf((float)textW) + 36.0f);
+    if (hitW > fieldFrame.size.width) {
+        hitW = fieldFrame.size.width;
+    }
+    CGFloat hitX = CGRectGetMidX(fieldFrame) - hitW * 0.5f;
+    return CGRectMake(hitX, fieldFrame.origin.y - 4.0f, hitW, fieldFrame.size.height + 8.0f);
+}
+
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    CGPoint pt = [touch locationInView:self];
+    if (gestureRecognizer == self.titleLongPress) {
+        if (self.isClosing || [self.titleField isFirstResponder]) {
+            return NO;
+        }
+        return CGRectContainsPoint([self titleHitRect], pt);
+    }
     if (gestureRecognizer == self.dismissTap) {
         if ([self.titleField isFirstResponder]) {
             // Tap anywhere outside titleField dismisses keyboard cleanly
-            CGPoint pt = [touch locationInView:self];
             if (CGRectContainsPoint(self.titleField.frame, pt)) return NO;
             return YES;
         }
-        CGPoint pt = [touch locationInView:self];
-        if (CGRectContainsPoint(self.glassCard.frame, pt) || CGRectContainsPoint(self.titleField.frame, pt)) {
+        if (CGRectContainsPoint(self.glassCard.frame, pt) || CGRectContainsPoint([self titleHitRect], pt)) {
             return NO;
         }
     }
     return YES;
+}
+
+- (void)onTitleLongPress:(UILongPressGestureRecognizer *)lp {
+    if (lp.state != UIGestureRecognizerStateBegan || self.isClosing) return;
+    if ([self.titleField isFirstResponder]) return;
+
+    self.isTitleRenameAllowed = YES;
+    self.titleField.userInteractionEnabled = YES;
+    BOOL started = [self.titleField becomeFirstResponder];
+    if (!started) {
+        self.isTitleRenameAllowed = NO;
+        self.titleField.userInteractionEnabled = NO;
+        return;
+    }
+
+    // Subtle visual pop so the user immediately feels rename mode activate
+    __weak LiquidGlassFolderOverlayView *weakSelf = self;
+    [UIView animateWithDuration:0.10 animations:^{
+        LiquidGlassFolderOverlayView *ss = weakSelf;
+        if (ss && !ss.isClosing) {
+            ss.titleField.transform = CGAffineTransformMakeScale(1.06f, 1.06f);
+        }
+    } completion:^(BOOL finished) {
+        [UIView animateWithDuration:0.12 animations:^{
+            LiquidGlassFolderOverlayView *ss = weakSelf;
+            if (ss && !ss.isClosing) {
+                ss.titleField.transform = CGAffineTransformIdentity;
+            }
+        }];
+    }];
 }
 
 - (void)onBackdropTapped {
@@ -720,8 +785,14 @@ static void LGFLaunchSBIcon(SBIcon *icon) {
     }
 }
 
+- (BOOL)textFieldShouldBeginEditing:(UITextField *)textField {
+    return self.isTitleRenameAllowed;
+}
+
 - (void)textFieldDidBeginEditing:(UITextField *)textField {
     textField.layer.shouldRasterize = NO;
+    textField.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.16f];
+    textField.layer.cornerRadius = 10.0f;
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
@@ -730,6 +801,10 @@ static void LGFLaunchSBIcon(SBIcon *icon) {
 }
 
 - (void)textFieldDidEndEditing:(UITextField *)textField {
+    self.isTitleRenameAllowed = NO;
+    textField.userInteractionEnabled = NO;
+    textField.backgroundColor = [UIColor clearColor];
+    textField.layer.cornerRadius = 0.0f;
     NSString *trimmed = [textField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (trimmed.length > 0 && self.folder && [self.folder respondsToSelector:@selector(setDisplayName:)]) {
         [self.folder setDisplayName:trimmed];
