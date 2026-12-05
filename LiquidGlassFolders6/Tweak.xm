@@ -4,11 +4,12 @@
 #import <objc/runtime.h>
 
 // ============================================================================
-// LiquidGlassFolders6 v1.0.3 — 60 FPS GPU-Rasterized Floating Glass Folders
+// LiquidGlassFolders6 v1.0.4 — 60 FPS GPU-Rasterized Floating Glass Folders
 // Eliminates SGX543 offscreen FBO lag during zoom by rasterizing glassCard &
 // titleField into single GPU textures, disabling gridClipView mask during zoom,
-// running a ~2.5ms 64x96 vImage blur on iPhone 4S (iOS 6), and requiring a
-// long-press on the folder title to rename (prevents accidental tap-to-edit).
+// running a ~2.5ms 64x96 vImage blur on iPhone 4S (iOS 6), requiring a
+// long-press on the folder title to rename, and using a native iOS dark
+// silhouette highlight overlay when tapping app icons.
 // ============================================================================
 
 @interface SBIcon : NSObject
@@ -202,6 +203,19 @@ static UIImage *LGFImageForIcon(SBIcon *icon) {
         img = [icon generateIconImage:2];
     }
     return img ? img : LGFFallbackAppIcon();
+}
+
+static UIImage *LGFDarkHighlightMaskForImage(UIImage *iconImg) {
+    if (!iconImg) return nil;
+    CGSize sz = CGSizeMake(57.0f, 57.0f);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0f);
+    CGRect r = CGRectMake(0.0f, 0.0f, sz.width, sz.height);
+    [iconImg drawInRect:r];
+    [[UIColor colorWithWhite:0.0f alpha:0.42f] setFill];
+    UIRectFillUsingBlendMode(r, kCGBlendModeSourceIn);
+    UIImage *maskImg = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return maskImg;
 }
 
 static NSString *LGFBadgeTextForIcon(SBIcon *icon) {
@@ -493,11 +507,12 @@ static void LGFLaunchSBIcon(SBIcon *icon) {
         cellBtn.tag = (NSInteger)i;
         cellBtn.frame = CGRectMake(cellX, cellY, cellSize, cellSize);
         cellBtn.backgroundColor = [UIColor clearColor];
-        [cellBtn addTarget:self action:@selector(onIconTouchDown:) forControlEvents:UIControlEventTouchDown];
-        [cellBtn addTarget:self action:@selector(onIconTouchUp:) forControlEvents:(UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
+        [cellBtn addTarget:self action:@selector(onIconTouchDown:) forControlEvents:(UIControlEventTouchDown | UIControlEventTouchDragEnter)];
+        [cellBtn addTarget:self action:@selector(onIconTouchUp:) forControlEvents:(UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit)];
         [cellBtn addTarget:self action:@selector(onIconTapped:) forControlEvents:UIControlEventTouchUpInside];
 
         UIImageView *iconIV = [[UIImageView alloc] initWithFrame:CGRectMake(iconOffsetX, 3.0f, iconSz, iconSz)];
+        iconIV.tag = 9001;
         iconIV.contentMode = UIViewContentModeScaleAspectFit;
         iconIV.image = LGFImageForIcon(icon);
         iconIV.userInteractionEnabled = NO;
@@ -721,30 +736,61 @@ static void LGFLaunchSBIcon(SBIcon *icon) {
     [self dismissAnimated:YES completion:nil];
 }
 
+- (UIImageView *)dimOverlayForIconButton:(UIButton *)btn createIfNeeded:(BOOL)create {
+    if (!btn) return nil;
+    UIImageView *dimIV = (UIImageView *)[btn viewWithTag:9002];
+    if (dimIV || !create) return dimIV;
+
+    UIImageView *iconIV = (UIImageView *)[btn viewWithTag:9001];
+    if (!iconIV || !iconIV.image) return nil;
+
+    dimIV = [[UIImageView alloc] initWithFrame:iconIV.frame];
+    dimIV.tag = 9002;
+    dimIV.contentMode = UIViewContentModeScaleAspectFit;
+    dimIV.image = LGFDarkHighlightMaskForImage(iconIV.image);
+    dimIV.alpha = 0.0f;
+    dimIV.userInteractionEnabled = NO;
+    [btn insertSubview:dimIV aboveSubview:iconIV];
+    return dimIV;
+}
+
 - (void)onIconTouchDown:(UIButton *)btn {
-    [UIView animateWithDuration:0.10 animations:^{
-        btn.transform = CGAffineTransformMakeScale(0.92f, 0.92f);
-        btn.alpha = 0.72f;
-    }];
+    UIImageView *dimIV = [self dimOverlayForIconButton:btn createIfNeeded:YES];
+    if (dimIV) {
+        dimIV.alpha = 1.0f;
+    }
 }
 
 - (void)onIconTouchUp:(UIButton *)btn {
-    [UIView animateWithDuration:0.14 animations:^{
-        btn.transform = CGAffineTransformIdentity;
-        btn.alpha = 1.0f;
-    }];
+    UIImageView *dimIV = [self dimOverlayForIconButton:btn createIfNeeded:NO];
+    if (dimIV) {
+        [UIView animateWithDuration:0.14 animations:^{
+            dimIV.alpha = 0.0f;
+        }];
+    }
 }
 
 - (void)onIconTapped:(UIButton *)btn {
-    btn.transform = CGAffineTransformIdentity;
-    btn.alpha = 1.0f;
     if (self.isClosing) return;
     if ([self.titleField isFirstResponder]) {
+        [self onIconTouchUp:btn];
         [self.titleField resignFirstResponder];
         return;
     }
     NSInteger idx = btn.tag;
-    if (idx < 0 || (NSUInteger)idx >= self.icons.count) return;
+    if (idx < 0 || (NSUInteger)idx >= self.icons.count) {
+        [self onIconTouchUp:btn];
+        return;
+    }
+
+    // Keep native iOS dark press overlay briefly as the app launches, then fade smoothly
+    UIImageView *dimIV = [self dimOverlayForIconButton:btn createIfNeeded:YES];
+    if (dimIV) {
+        dimIV.alpha = 1.0f;
+        [UIView animateWithDuration:0.16 animations:^{
+            dimIV.alpha = 0.0f;
+        }];
+    }
 
     SBIcon *icon = [self.icons objectAtIndex:(NSUInteger)idx];
     self.isLaunchingApp = YES;
