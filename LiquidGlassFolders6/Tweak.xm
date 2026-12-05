@@ -4,10 +4,9 @@
 #import <objc/runtime.h>
 
 // ============================================================================
-// LiquidGlassFolders6 v1.0.0 — Modern Floating Liquid Glass Folders for iOS 6
-// Zooms smoothly out of the tapped folder icon into a centered rounded Liquid
-// Glass square card over a fast vImage-blurred Home Screen backdrop (60 FPS).
-// Does NOT modify closed Home Screen folder icons (preserves user's theme!).
+// LiquidGlassFolders6 v1.0.1 — Modern Floating Liquid Glass Folders for iOS 6
+// Hooks SBIconController -iconTapped: (primary iOS 6 entry point) + SBFolderIcon
+// launch & openFolder fallbacks; zooms smoothly out of the exact tapped icon!
 // ============================================================================
 
 @interface SBIcon : NSObject
@@ -17,9 +16,19 @@
 - (UIImage *)generateIconImage:(int)format;
 - (id)badgeNumberOrString;
 - (NSInteger)badgeValue;
+- (id)application;
 - (void)launch;
 - (void)launchFromViewSwitcher;
 - (void)launchFromLocation:(int)location;
+@end
+
+@interface SBFolderIcon : SBIcon
+- (id)folder;
+@end
+
+@interface SBIconView : UIView
+- (SBIcon *)icon;
+- (id)folder;
 @end
 
 @interface SBIconListModel : NSObject
@@ -44,12 +53,15 @@
 - (BOOL)isEditing;
 - (void)setIsEditing:(BOOL)editing;
 - (UIView *)contentView;
+- (void)iconTapped:(SBIconView *)iconView;
 - (void)openFolder:(SBFolder *)folder animated:(BOOL)animated;
+- (void)openFolder:(SBFolder *)folder animated:(BOOL)animated fromCloseBox:(BOOL)fromCloseBox;
 - (void)closeFolderAnimated:(BOOL)animated;
 - (void)closeFolderAnimated:(BOOL)animated toSwitcher:(BOOL)toSwitcher;
 @end
 
 @interface SBUIController : NSObject
++ (id)sharedInstance;
 - (BOOL)clickedMenuButton;
 - (void)activateApplicationAnimated:(id)app;
 @end
@@ -241,6 +253,15 @@ static void LGFLaunchSBIcon(SBIcon *icon) {
         [icon launchFromLocation:0];
     } else if ([icon respondsToSelector:@selector(launchFromViewSwitcher)]) {
         [icon launchFromViewSwitcher];
+    } else if ([icon respondsToSelector:@selector(application)]) {
+        id app = [icon application];
+        Class uiCls = NSClassFromString(@"SBUIController");
+        if (app && uiCls && [uiCls respondsToSelector:@selector(sharedInstance)]) {
+            SBUIController *uic = [uiCls sharedInstance];
+            if (uic && [uic respondsToSelector:@selector(activateApplicationAnimated:)]) {
+                [uic activateApplicationAnimated:app];
+            }
+        }
     }
 }
 
@@ -250,6 +271,7 @@ static void LGFLaunchSBIcon(SBIcon *icon) {
 @interface LiquidGlassFolderOverlayView : UIView <UIScrollViewDelegate, UITextFieldDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) SBFolder *folder;
 @property (nonatomic, assign) SBIconController *iconController;
+@property (nonatomic, assign) SBIconView *originIconView;
 @property (nonatomic, strong) NSArray *icons;
 @property (nonatomic, assign) CGPoint originIconCenter;
 @property (nonatomic, assign) BOOL isClosing;
@@ -640,15 +662,20 @@ static void LGFLaunchSBIcon(SBIcon *icon) {
     if (lp.state != UIGestureRecognizerStateBegan || self.isClosing) return;
     SBFolder *targetFolder = self.folder;
     SBIconController *ic = self.iconController;
+    SBIconView *origIV = self.originIconView;
     [self dismissAnimated:NO completion:^{
         if (ic && [ic respondsToSelector:@selector(setIsEditing:)]) {
             [ic setIsEditing:YES];
         }
+        gForceNativeFolderOpen = YES;
         if (ic && targetFolder && [ic respondsToSelector:@selector(openFolder:animated:)]) {
-            gForceNativeFolderOpen = YES;
             [ic openFolder:targetFolder animated:YES];
-            gForceNativeFolderOpen = NO;
+        } else if (ic && targetFolder && [ic respondsToSelector:@selector(openFolder:animated:fromCloseBox:)]) {
+            [ic openFolder:targetFolder animated:YES fromCloseBox:NO];
+        } else if (ic && origIV && [ic respondsToSelector:@selector(iconTapped:)]) {
+            [ic iconTapped:origIV];
         }
+        gForceNativeFolderOpen = NO;
     }];
 }
 
@@ -681,47 +708,96 @@ static void LGFLaunchSBIcon(SBIcon *icon) {
 @end
 
 // ============================================================================
-// Safe SpringBoard Hooks (Zero Safe Mode, Preserves Native Wiggle/Edit Mode)
+// Unified Safe Presenter (Works across ALL iOS 6 SpringBoard folder entry paths)
 // ============================================================================
-%hook SBIconController
-
-- (void)openFolder:(SBFolder *)folder animated:(BOOL)animated {
-    if (gForceNativeFolderOpen || !folder) {
-        %orig;
-        return;
+static BOOL LGFOpenLiquidGlassFolder(SBIconController *ic, SBFolder *folder, SBIconView *tappedIconView, BOOL animated) {
+    if (gForceNativeFolderOpen || !folder) return NO;
+    if (!ic) {
+        Class icCls = NSClassFromString(@"SBIconController");
+        if (icCls && [icCls respondsToSelector:@selector(sharedInstance)]) {
+            ic = [icCls sharedInstance];
+        }
     }
-    // In wiggle/edit mode, let iOS 6 native drag-and-drop folder editor run untouched
-    if ([self respondsToSelector:@selector(isEditing)] && [self isEditing]) {
-        %orig;
-        return;
+    if (ic && [ic respondsToSelector:@selector(isEditing)] && [ic isEditing]) {
+        return NO;
     }
 
     if (gActiveGlassFolder) {
         [gActiveGlassFolder dismissAnimated:NO completion:nil];
     }
 
-    UIView *contentV = [self respondsToSelector:@selector(contentView)] ? [self contentView] : nil;
-    UIView *hostView = (contentV && contentV.window) ? contentV.window : contentV;
+    UIView *hostView = nil;
+    if (tappedIconView && tappedIconView.window) {
+        hostView = tappedIconView.window;
+    }
+    if (!hostView && ic && [ic respondsToSelector:@selector(contentView)]) {
+        UIView *cv = [ic contentView];
+        hostView = (cv && cv.window) ? cv.window : cv;
+    }
     if (!hostView) {
         hostView = [UIApplication sharedApplication].keyWindow;
     }
-    if (!hostView) {
-        %orig;
-        return;
+    if (!hostView) return NO;
+
+    CGPoint originCenter;
+    if (tappedIconView && tappedIconView.superview) {
+        CGRect r = [tappedIconView convertRect:tappedIconView.bounds toView:hostView];
+        originCenter = CGPointMake(CGRectGetMidX(r), r.origin.y + MIN(28.5f, r.size.height * 0.42f));
+    } else {
+        originCenter = LGFFolderIconCenterInView(folder, hostView);
     }
 
-    CGPoint originCenter = LGFFolderIconCenterInView(folder, hostView);
     UIImage *blurred = LGFBlurredSnapshotFromView(hostView);
 
     LiquidGlassFolderOverlayView *overlay = [[LiquidGlassFolderOverlayView alloc]
         initWithFrame:hostView.bounds
                folder:folder
-       iconController:self
+       iconController:ic
       blurredBackdrop:blurred
      originIconCenter:originCenter];
+    overlay.originIconView = tappedIconView;
     gActiveGlassFolder = overlay;
     [hostView addSubview:overlay];
     [overlay presentAnimated:animated];
+    return YES;
+}
+
+// ============================================================================
+// Safe SpringBoard Hooks (Zero Safe Mode, Preserves Native Wiggle/Edit Mode)
+// ============================================================================
+%hook SBIconController
+
+- (void)iconTapped:(SBIconView *)iconView {
+    if (!gForceNativeFolderOpen && iconView && !([self respondsToSelector:@selector(isEditing)] && [self isEditing])) {
+        SBFolder *folder = nil;
+        SBIcon *icon = [iconView respondsToSelector:@selector(icon)] ? [iconView icon] : nil;
+        if (icon && [icon respondsToSelector:@selector(folder)]) {
+            id f = [(SBFolderIcon *)icon folder];
+            if (f) folder = (SBFolder *)f;
+        }
+        if (!folder && [iconView respondsToSelector:@selector(folder)]) {
+            id f = [iconView folder];
+            if (f) folder = (SBFolder *)f;
+        }
+        if (folder && LGFOpenLiquidGlassFolder(self, folder, iconView, YES)) {
+            return;
+        }
+    }
+    %orig;
+}
+
+- (void)openFolder:(SBFolder *)folder animated:(BOOL)animated {
+    if (LGFOpenLiquidGlassFolder(self, folder, nil, animated)) {
+        return;
+    }
+    %orig;
+}
+
+- (void)openFolder:(SBFolder *)folder animated:(BOOL)animated fromCloseBox:(BOOL)fromCloseBox {
+    if (LGFOpenLiquidGlassFolder(self, folder, nil, animated)) {
+        return;
+    }
+    %orig;
 }
 
 - (void)closeFolderAnimated:(BOOL)animated {
@@ -734,6 +810,30 @@ static void LGFLaunchSBIcon(SBIcon *icon) {
 - (void)closeFolderAnimated:(BOOL)animated toSwitcher:(BOOL)toSwitcher {
     if (gActiveGlassFolder) {
         [gActiveGlassFolder dismissAnimated:(animated && !toSwitcher) completion:nil];
+    }
+    %orig;
+}
+
+%end
+
+%hook SBFolderIcon
+
+- (void)launch {
+    if (!gForceNativeFolderOpen && [self respondsToSelector:@selector(folder)]) {
+        SBFolder *folder = (SBFolder *)[self folder];
+        if (folder && LGFOpenLiquidGlassFolder(nil, folder, nil, YES)) {
+            return;
+        }
+    }
+    %orig;
+}
+
+- (void)launchFromLocation:(int)location {
+    if (!gForceNativeFolderOpen && [self respondsToSelector:@selector(folder)]) {
+        SBFolder *folder = (SBFolder *)[self folder];
+        if (folder && LGFOpenLiquidGlassFolder(nil, folder, nil, YES)) {
+            return;
+        }
     }
     %orig;
 }
